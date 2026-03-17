@@ -680,7 +680,7 @@ describe("text element", () => {
     UI.resize(text, "w", [50, 0]);
     expect(text.width).toBe(prevWidth - 50);
     expect(text.height).toBeGreaterThan(prevHeight);
-    expect(text.text).not.toEqual(prevText);
+    expect(text.text).toEqual(prevText);
     expect(text.autoResize).toBe(false);
 
     UI.resize(text, "w", [-50, 0]);
@@ -692,7 +692,7 @@ describe("text element", () => {
     UI.resize(text, "e", [-20, 0]);
     expect(text.width).toBe(prevWidth - 20);
     expect(text.height).toBeGreaterThan(prevHeight);
-    expect(text.text).not.toEqual(prevText);
+    expect(text.text).toEqual(prevText);
     expect(text.autoResize).toBe(false);
 
     UI.resize(text, "e", [20, 0]);

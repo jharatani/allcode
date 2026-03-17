@@ -8,6 +8,7 @@ import {
   getFontString,
   getFontFamilyString,
   isTestEnv,
+  isSafari,
   MIME_TYPES,
   applyDarkModeFilter,
 } from "@excalidraw/common";
@@ -17,6 +18,8 @@ import {
   originalContainerCache,
   updateBoundElements,
   updateOriginalContainerCache,
+  measureText,
+  wrapTextPreservingWhitespaceWithExplicitNewlineMarkers,
 } from "@excalidraw/element";
 
 import { LinearElementEditor } from "@excalidraw/element";
@@ -54,6 +57,7 @@ import {
   parseClipboard,
   parseDataTransferEvent,
   parseDataTransferEventMimeTypes,
+  copyTextToSystemClipboard,
 } from "../clipboard";
 import {
   actionDecreaseFontSize,
@@ -93,6 +97,40 @@ const getTransform = (
 
 type SubmitHandler = () => void;
 
+const getDblClickSelectWordIntervalMs = () => {
+  const stored = Number(
+    localStorage.getItem("excalidraw.dblClickSelectWordIntervalMs"),
+  );
+  const raw = Number.isFinite(stored) ? stored : 200;
+  return Math.max(1, Math.min(2000, Math.floor(raw)));
+};
+
+const getTripleClickSelectLineIntervalMs = () => {
+  const stored = Number(
+    localStorage.getItem("excalidraw.tripleClickSelectLineIntervalMs"),
+  );
+  const raw = Number.isFinite(stored) ? stored : 150;
+  return Math.max(1, Math.min(2000, Math.floor(raw)));
+};
+
+const getTripleClickTotalIntervalMs = () =>
+  getDblClickSelectWordIntervalMs() + getTripleClickSelectLineIntervalMs();
+
+const WORD_COUNTDOWN_EVENT = "excalidraw:selectWordCountdown";
+const LINE_COUNTDOWN_EVENT = "excalidraw:selectLineCountdown";
+
+const emitCountdown = (
+  eventName: string,
+  detail: {
+    kind: "word" | "line";
+    remainingMs: number;
+    durationMs: number;
+    active: boolean;
+  },
+) => {
+  window.dispatchEvent(new CustomEvent(eventName, { detail }));
+};
+
 export const textWysiwyg = ({
   id,
   onChange,
@@ -103,6 +141,8 @@ export const textWysiwyg = ({
   excalidrawContainer,
   app,
   autoSelect = true,
+  initialPointerDownSceneCoords,
+  initialPointerDownClientCoords,
 }: {
   id: ExcalidrawElement["id"];
   /**
@@ -119,7 +159,24 @@ export const textWysiwyg = ({
   excalidrawContainer: HTMLDivElement | null;
   app: App;
   autoSelect?: boolean;
+  initialPointerDownSceneCoords?: { x: number; y: number };
+  initialPointerDownClientCoords?: { x: number; y: number };
 }): SubmitHandler => {
+  // 需求说明.txt#L30-33: 空格/换行符可视化（类似 VSCode "Render Whitespace: all"）
+  //
+  // 目标：
+  // - 用半透明 #a8a8a8 的点来表示空格
+  // - 用半透明 #a8a8a8 的点来表示换行符
+  //
+  // 设计选择（更稳、更少副作用）：
+  // - 不修改 textarea 的真实 value（避免影响复制/粘贴/光标/选择等行为）
+  // - 在 textarea 下方加一层“只绘制空白符点”的 overlay
+  //   - overlay 文字颜色为 transparent（保留排版宽度与换行）
+  //   - 空格/换行符用特殊 span（CSS 伪元素画点）来可视化
+  //
+  // 旧思路（不采用，但保留说明）：将空格替换成 "·" 或插入特殊字符
+  // 会改变文本宽度/字体渲染差异，导致排版与 textarea 不一致，从而出现错位。
+
   const textPropertiesUpdated = (
     updatedTextElement: ExcalidrawTextElement,
     editable: HTMLTextAreaElement,
@@ -140,7 +197,321 @@ export const textWysiwyg = ({
     return false;
   };
 
+  const whitespaceOverlay = document.createElement("div");
+  whitespaceOverlay.classList.add("excalidraw-wysiwyg__whitespaceOverlay");
+
+  const whitespaceOverlayTextNode = document.createTextNode("");
+  whitespaceOverlay.appendChild(whitespaceOverlayTextNode);
+
+  const caret = document.createElement("div");
+  caret.classList.add("excalidraw-wysiwyg__caret");
+  Object.assign(caret.style, {
+    position: "absolute",
+    display: "none",
+    left: "0px",
+    top: "0px",
+    width: "2px",
+    height: "1em",
+    background: "currentcolor",
+    pointerEvents: "none",
+  });
+  whitespaceOverlay.appendChild(caret);
+
+  let lastWhitespaceOverlayValue = "";
+  const updateWhitespaceOverlayContent = () => {
+    const nextValue = editable.value;
+    if (lastWhitespaceOverlayValue === nextValue) {
+      return;
+    }
+
+    const prevValue = lastWhitespaceOverlayValue;
+    const prevLen = prevValue.length;
+    const nextLen = nextValue.length;
+
+    let prefixLen = 0;
+    while (
+      prefixLen < prevLen &&
+      prefixLen < nextLen &&
+      prevValue[prefixLen] === nextValue[prefixLen]
+    ) {
+      prefixLen += 1;
+    }
+
+    let suffixLen = 0;
+    while (
+      suffixLen < prevLen - prefixLen &&
+      suffixLen < nextLen - prefixLen &&
+      prevValue[prevLen - 1 - suffixLen] === nextValue[nextLen - 1 - suffixLen]
+    ) {
+      suffixLen += 1;
+    }
+
+    const oldMidLen = prevLen - prefixLen - suffixLen;
+    const newMid = nextValue.slice(prefixLen, nextLen - suffixLen);
+
+    whitespaceOverlayTextNode.replaceData(prefixLen, oldMidLen, newMid);
+    lastWhitespaceOverlayValue = nextValue;
+  };
+
   let LAST_THEME = app.state.theme;
+
+  let caretUpdateRaf: number | null = null;
+  let keepCaretVisibleWhilePointerDown = false;
+  const scheduleCaretUpdate = () => {
+    if (caretUpdateRaf != null) {
+      cancelAnimationFrame(caretUpdateRaf);
+    }
+    caretUpdateRaf = requestAnimationFrame(() => {
+      caretUpdateRaf = null;
+      updateCaret();
+    });
+  };
+
+  const updateCaret = () => {
+    if (document.activeElement !== editable) {
+      if (keepCaretVisibleWhilePointerDown) {
+        return;
+      }
+      caret.style.display = "none";
+      return;
+    }
+
+    const updatedTextElement = app.scene.getElement<ExcalidrawTextElement>(id);
+    if (!updatedTextElement || !isTextElement(updatedTextElement)) {
+      caret.style.display = "none";
+      return;
+    }
+
+    const lineHeightPx =
+      updatedTextElement.fontSize * updatedTextElement.lineHeight;
+    if (lineHeightPx <= 0) {
+      caret.style.display = "none";
+      return;
+    }
+
+    const editorWidth =
+      parseFloat(editable.style.width) || updatedTextElement.width;
+    const textNodeValue = whitespaceOverlayTextNode.nodeValue ?? "";
+    const caretIndex = Math.max(
+      0,
+      Math.min(textNodeValue.length, editable.selectionEnd ?? 0),
+    );
+
+    const overlayStyle = window.getComputedStyle(whitespaceOverlay);
+    const transformStr = overlayStyle.transform;
+    const DOMMatrixReadOnlyCtor: any = (window as any).DOMMatrixReadOnly;
+    const matrix: any = DOMMatrixReadOnlyCtor
+      ? transformStr && transformStr !== "none"
+        ? new DOMMatrixReadOnlyCtor(transformStr)
+        : new DOMMatrixReadOnlyCtor()
+      : null;
+    const hasRotationOrSkew = matrix
+      ? Math.abs(matrix.b) > 1e-6 || Math.abs(matrix.c) > 1e-6
+      : false;
+
+    if (hasRotationOrSkew) {
+      const normalizedValue = editable.value.replace(/\r\n?/g, "\n");
+      const font = getFontString(updatedTextElement);
+      const { lines, explicitNewlineAfterLine } =
+        whitespaceOverlay.style.whiteSpace === "pre-wrap" ||
+        whitespaceOverlay.style.whiteSpace === "break-spaces"
+          ? wrapTextPreservingWhitespaceWithExplicitNewlineMarkers(
+              normalizedValue,
+              font,
+              editorWidth,
+            )
+          : {
+              lines: normalizedValue.split("\n"),
+              explicitNewlineAfterLine: normalizedValue
+                .split("\n")
+                .map((_line, idx, arr) => idx < arr.length - 1),
+            };
+
+      const lineStartIndices: number[] = [];
+      let currentIndex = 0;
+      for (let i = 0; i < lines.length; i++) {
+        lineStartIndices.push(currentIndex);
+        currentIndex += lines[i]?.length ?? 0;
+        if (explicitNewlineAfterLine[i]) {
+          currentIndex += 1;
+        }
+      }
+
+      const normalizedCaretIndex = Math.max(
+        0,
+        Math.min(normalizedValue.length, editable.selectionEnd ?? 0),
+      );
+
+      let lineIndex = 0;
+      for (let i = 0; i < lineStartIndices.length; i++) {
+        if (lineStartIndices[i] <= normalizedCaretIndex) {
+          lineIndex = i;
+        } else {
+          break;
+        }
+      }
+
+      const lineText = lines[lineIndex] ?? "";
+      const lineStartIndex = lineStartIndices[lineIndex] ?? 0;
+      const col = Math.max(
+        0,
+        Math.min(lineText.length, normalizedCaretIndex - lineStartIndex),
+      );
+
+      const lineWidth =
+        lineText === ""
+          ? 0
+          : measureText(lineText, font, updatedTextElement.lineHeight).width;
+
+      let lineOffsetX = 0;
+      if (updatedTextElement.textAlign === "center") {
+        lineOffsetX = (editorWidth - lineWidth) / 2;
+      } else if (updatedTextElement.textAlign === "right") {
+        lineOffsetX = editorWidth - lineWidth;
+      }
+      lineOffsetX = Math.max(0, lineOffsetX);
+
+      const prefix = lineText.slice(0, col);
+      const prefixWidth =
+        prefix === ""
+          ? 0
+          : measureText(prefix, font, updatedTextElement.lineHeight).width;
+
+      caret.style.display = "block";
+      caret.style.left = `${lineOffsetX + prefixWidth}px`;
+      caret.style.top = `${lineIndex * lineHeightPx}px`;
+      caret.style.height = `${lineHeightPx}px`;
+      return;
+    }
+
+    const parsePx = (v: string) => {
+      const n = parseFloat(v);
+      return Number.isFinite(n) ? n : 0;
+    };
+
+    const originParts = overlayStyle.transformOrigin.split(" ");
+    const originX = parsePx(originParts[0] ?? "0");
+    const originY = parsePx(originParts[1] ?? "0");
+    const invMatrix = matrix ? matrix.inverse() : null;
+
+    const offsetParent =
+      (whitespaceOverlay.offsetParent as HTMLElement | null) ??
+      whitespaceOverlay.parentElement;
+    const parentRect = offsetParent?.getBoundingClientRect() ?? {
+      left: 0,
+      top: 0,
+    };
+    const baseLeft = parentRect.left + parsePx(whitespaceOverlay.style.left);
+    const baseTop = parentRect.top + parsePx(whitespaceOverlay.style.top);
+
+    const viewportToLocal = (clientX: number, clientY: number) => {
+      if (!invMatrix || typeof DOMPoint === "undefined") {
+        return { x: clientX - baseLeft, y: clientY - baseTop };
+      }
+      const relX = clientX - baseLeft - originX;
+      const relY = clientY - baseTop - originY;
+      const p = new DOMPoint(relX, relY).matrixTransform(invMatrix);
+      return { x: p.x + originX, y: p.y + originY };
+    };
+
+    const range = document.createRange();
+    const getCharRect = (idx: number): DOMRect | null => {
+      if (idx < 0 || idx >= textNodeValue.length) {
+        return null;
+      }
+      range.setStart(whitespaceOverlayTextNode, idx);
+      range.setEnd(whitespaceOverlayTextNode, idx + 1);
+      const rects =
+        "getClientRects" in range && typeof range.getClientRects === "function"
+          ? range.getClientRects()
+          : [];
+      if (rects.length > 0) {
+        return rects[0]!;
+      }
+      const r =
+        "getBoundingClientRect" in range &&
+        typeof (range as any).getBoundingClientRect === "function"
+          ? (range as any).getBoundingClientRect()
+          : null;
+      if (r && (r.width > 0 || r.height > 0)) {
+        return r as DOMRect;
+      }
+      return null;
+    };
+
+    const getAlignedX = () => {
+      if (updatedTextElement.textAlign === "center") {
+        return editorWidth / 2;
+      }
+      if (updatedTextElement.textAlign === "right") {
+        return editorWidth;
+      }
+      return 0;
+    };
+
+    let caretLocalX = 0;
+    let caretLocalY = 0;
+
+    if (textNodeValue.length === 0) {
+      caretLocalX = getAlignedX();
+      caretLocalY = 0;
+    } else if (caretIndex > 0 && textNodeValue[caretIndex - 1] === "\n") {
+      const nextRect = getCharRect(caretIndex);
+      if (nextRect) {
+        const p = viewportToLocal(nextRect.left, nextRect.top);
+        caretLocalX = p.x;
+        caretLocalY = p.y;
+      } else {
+        let nlCount = 0;
+        let prevIdx = caretIndex - 1;
+        while (prevIdx >= 0 && textNodeValue[prevIdx] === "\n") {
+          nlCount += 1;
+          prevIdx -= 1;
+        }
+        const prevRect = getCharRect(prevIdx);
+        caretLocalX = getAlignedX();
+        if (prevRect) {
+          const scaledLineAdvance = lineHeightPx * matrix.d * nlCount;
+          const p = viewportToLocal(
+            prevRect.left,
+            prevRect.top + scaledLineAdvance,
+          );
+          caretLocalY = p.y;
+        } else {
+          caretLocalY = lineHeightPx * nlCount;
+        }
+      }
+    } else if (
+      caretIndex >= textNodeValue.length ||
+      textNodeValue[caretIndex] === "\n"
+    ) {
+      const prevIdx = Math.min(textNodeValue.length - 1, caretIndex - 1);
+      const prevRect = getCharRect(prevIdx);
+      if (prevRect) {
+        const p = viewportToLocal(prevRect.right, prevRect.top);
+        caretLocalX = p.x;
+        caretLocalY = p.y;
+      } else {
+        caretLocalX = getAlignedX();
+        caretLocalY = 0;
+      }
+    } else {
+      const rect = getCharRect(caretIndex);
+      if (rect) {
+        const p = viewportToLocal(rect.left, rect.top);
+        caretLocalX = p.x;
+        caretLocalY = p.y;
+      } else {
+        caretLocalX = getAlignedX();
+        caretLocalY = 0;
+      }
+    }
+
+    caret.style.display = "block";
+    caret.style.left = `${caretLocalX}px`;
+    caret.style.top = `${caretLocalY}px`;
+    caret.style.height = `${lineHeightPx}px`;
+  };
 
   const updateWysiwygStyle = () => {
     LAST_THEME = app.state.theme;
@@ -161,11 +532,11 @@ export const textWysiwyg = ({
         app.scene.getNonDeletedElementsMap(),
       );
 
-      let width = updatedTextElement.width;
+      const width = updatedTextElement.width;
 
       // set to element height by default since that's
       // what is going to be used for unbounded text
-      let height = updatedTextElement.height;
+      const height = updatedTextElement.height;
 
       let maxWidth = updatedTextElement.width;
       let maxHeight = updatedTextElement.height;
@@ -243,21 +614,15 @@ export const textWysiwyg = ({
       }
       const [viewportX, viewportY] = getViewportCoords(coordX, coordY);
 
-      if (!container) {
-        maxWidth = (appState.width - 8 - viewportX) / appState.zoom.value;
-        width = Math.min(width, maxWidth);
-      } else {
-        width += 0.5;
-      }
-
-      // add 5% buffer otherwise it causes wysiwyg to jump
-      height *= 1.05;
-
       const font = getFontString(updatedTextElement);
 
       // Make sure text editor height doesn't go beyond viewport
       const editorMaxHeight =
         (appState.height - viewportY) / appState.zoom.value;
+      const caretColor =
+        appState.theme === THEME.DARK
+          ? applyDarkModeFilter(updatedTextElement.strokeColor)
+          : updatedTextElement.strokeColor;
       Object.assign(editable.style, {
         font,
         // must be defined *after* font ¯\_(ツ)_/¯
@@ -276,21 +641,37 @@ export const textWysiwyg = ({
         ),
         textAlign,
         verticalAlign,
-        color:
-          appState.theme === THEME.DARK
-            ? applyDarkModeFilter(updatedTextElement.strokeColor)
-            : updatedTextElement.strokeColor,
+        color: "transparent",
+        caretColor: "transparent",
         opacity: updatedTextElement.opacity / 100,
         maxHeight: `${editorMaxHeight}px`,
+      });
+      caret.style.background = caretColor;
+
+      // overlay 必须与 textarea 完全同样的几何与排版参数，否则点会错位
+      Object.assign(whitespaceOverlay.style, {
+        font: editable.style.font,
+        lineHeight: editable.style.lineHeight,
+        width: editable.style.width,
+        height: editable.style.height,
+        left: editable.style.left,
+        top: editable.style.top,
+        transform: editable.style.transform,
+        textAlign: editable.style.textAlign,
+        verticalAlign: editable.style.verticalAlign,
+        opacity: editable.style.opacity,
+        maxHeight: editable.style.maxHeight,
       });
       editable.scrollTop = 0;
       // For some reason updating font attribute doesn't set font family
       // hence updating font family explicitly for test environment
       if (isTestEnv()) {
         editable.style.fontFamily = getFontFamilyString(updatedTextElement);
+        whitespaceOverlay.style.fontFamily = editable.style.fontFamily;
       }
 
       app.scene.mutateElement(updatedTextElement, { x: coordX, y: coordY });
+      scheduleCaretUpdate();
     }
   };
 
@@ -299,15 +680,22 @@ export const textWysiwyg = ({
   editable.dir = "auto";
   editable.tabIndex = 0;
   editable.dataset.type = "wysiwyg";
-  // prevent line wrapping on Safari
-  editable.wrap = "off";
   editable.classList.add("excalidraw-wysiwyg");
+
+  const supportsBreakSpaces =
+    typeof CSS !== "undefined" &&
+    typeof CSS.supports === "function" &&
+    CSS.supports("white-space", "break-spaces");
 
   let whiteSpace = "pre";
   let wordBreak = "normal";
 
-  if (isBoundToContainer(element) || !element.autoResize) {
-    whiteSpace = "pre-wrap";
+  const shouldWrap = isBoundToContainer(element) || !element.autoResize;
+
+  editable.wrap = shouldWrap && !isSafari ? "soft" : "off";
+
+  if (shouldWrap) {
+    whiteSpace = supportsBreakSpaces ? "break-spaces" : "pre-wrap";
     wordBreak = "break-word";
   }
   Object.assign(editable.style, {
@@ -330,8 +718,489 @@ export const textWysiwyg = ({
     overflowWrap: "break-word",
     boxSizing: "content-box",
   });
+
+  // overlay 的基础样式必须与 textarea 保持一致（同样的布局/换行规则），
+  // 同时：
+  // - 指针事件关闭，避免影响编辑交互
+  // - 自身文字透明，仅绘制空白符点
+  // - 层级在 textarea 下方（通过 DOM 顺序 + zIndex 微调）
+  Object.assign(whitespaceOverlay.style, {
+    position: "absolute",
+    display: "inline-block",
+    minHeight: "1em",
+    backfaceVisibility: "hidden",
+    margin: 0,
+    padding: 0,
+    border: 0,
+    outline: 0,
+    resize: "none",
+    background: "transparent",
+    overflow: "hidden",
+    // textarea 的 zIndex 为 --zIndex-wysiwyg；overlay 在其下方
+    zIndex: "calc(var(--zIndex-wysiwyg) - 1)",
+    wordBreak,
+    whiteSpace,
+    overflowWrap: "break-word",
+    boxSizing: "content-box",
+    pointerEvents: "none",
+    color: "transparent",
+  });
   editable.value = element.originalText;
   updateWysiwygStyle();
+  updateWhitespaceOverlayContent();
+  scheduleCaretUpdate();
+
+  const getSelectionIndexFromPointerDown = () => {
+    // 二次单击进入编辑时，根据点击位置计算 textarea selectionStart/End：
+    // - 将点击点从旋转后的坐标系“反旋转”回元素本地坐标
+    // - 用与编辑器一致的软换行（pre-wrap）拆分为行，并保留真实换行符位置
+    // - 结合 textAlign 计算每行起始偏移，再用二分查找定位字符索引
+    if (!initialPointerDownSceneCoords && !initialPointerDownClientCoords) {
+      return null;
+    }
+
+    const updatedTextElement = app.scene.getElement<ExcalidrawTextElement>(id);
+    if (!updatedTextElement || !isTextElement(updatedTextElement)) {
+      return null;
+    }
+
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const container = getContainerElement(updatedTextElement, elementsMap);
+    const angle = getTextElementAngle(updatedTextElement, container);
+
+    if (angle !== 0) {
+      return null;
+    }
+
+    const centerX = updatedTextElement.x + updatedTextElement.width / 2;
+    const centerY = updatedTextElement.y + updatedTextElement.height / 2;
+
+    const rotateAround = (
+      x: number,
+      y: number,
+      cx: number,
+      cy: number,
+      angle: number,
+    ) => {
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const dx = x - cx;
+      const dy = y - cy;
+      return {
+        x: cx + dx * cos - dy * sin,
+        y: cy + dx * sin + dy * cos,
+      };
+    };
+
+    const unrotatedPointer = initialPointerDownSceneCoords
+      ? rotateAround(
+          initialPointerDownSceneCoords.x,
+          initialPointerDownSceneCoords.y,
+          centerX,
+          centerY,
+          -angle,
+        )
+      : null;
+
+    const lineHeightPx =
+      updatedTextElement.fontSize * updatedTextElement.lineHeight;
+    if (lineHeightPx <= 0) {
+      return 0;
+    }
+
+    if (unrotatedPointer) {
+      const localX = unrotatedPointer.x - updatedTextElement.x;
+      const localY = unrotatedPointer.y - updatedTextElement.y;
+
+      const editorWidth =
+        parseFloat(editable.style.width) || updatedTextElement.width;
+
+      const normalizedValue = editable.value.replace(/\r\n?/g, "\n");
+      const font = getFontString(updatedTextElement);
+
+      const { lines, explicitNewlineAfterLine } =
+        whitespaceOverlay.style.whiteSpace === "pre-wrap" ||
+        whitespaceOverlay.style.whiteSpace === "break-spaces"
+          ? wrapTextPreservingWhitespaceWithExplicitNewlineMarkers(
+              normalizedValue,
+              font,
+              editorWidth,
+            )
+          : {
+              lines: normalizedValue.split("\n"),
+              explicitNewlineAfterLine: normalizedValue
+                .split("\n")
+                .map((_line, idx, arr) => idx < arr.length - 1),
+            };
+
+      const lineStartIndices: number[] = [];
+      let currentIndex = 0;
+      for (let i = 0; i < lines.length; i++) {
+        lineStartIndices.push(currentIndex);
+        currentIndex += lines[i]?.length ?? 0;
+        if (explicitNewlineAfterLine[i]) {
+          currentIndex += 1;
+        }
+      }
+
+      const clampedLineIndex = Math.max(
+        0,
+        Math.min(lines.length - 1, Math.floor((localY + 1e-6) / lineHeightPx)),
+      );
+
+      const lineText = lines[clampedLineIndex] ?? "";
+      const lineWidth =
+        lineText === ""
+          ? 0
+          : measureText(lineText, font, updatedTextElement.lineHeight).width;
+
+      let lineOffsetX = 0;
+      if (updatedTextElement.textAlign === "center") {
+        lineOffsetX = (editorWidth - lineWidth) / 2;
+      } else if (updatedTextElement.textAlign === "right") {
+        lineOffsetX = editorWidth - lineWidth;
+      }
+      lineOffsetX = Math.max(0, lineOffsetX);
+      const xWithinLine = localX - lineOffsetX;
+
+      const getPrefixWidth = (length: number) => {
+        if (length <= 0) {
+          return 0;
+        }
+        const prefix = lineText.slice(0, length);
+        return prefix === ""
+          ? 0
+          : measureText(prefix, font, updatedTextElement.lineHeight).width;
+      };
+
+      let charIndex = 0;
+      if (xWithinLine <= 0) {
+        charIndex = 0;
+      } else if (xWithinLine >= lineWidth) {
+        charIndex = lineText.length;
+      } else {
+        let lo = 0;
+        let hi = lineText.length;
+        while (lo < hi) {
+          const mid = Math.floor((lo + hi) / 2);
+          if (getPrefixWidth(mid) <= xWithinLine) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+        charIndex = Math.max(0, Math.min(lineText.length, lo));
+      }
+
+      const resolved =
+        (lineStartIndices[clampedLineIndex] ?? 0) +
+        Math.max(0, Math.min(lineText.length, charIndex));
+
+      if (
+        (window as any).__e2eOverlay ||
+        (window as any).EXCALIDRAW_WYSIWYG_DEBUG
+      ) {
+        const canvasRect = canvas.getBoundingClientRect();
+        (window as any).__e2eWysiwygPointerDebug = {
+          method: "scene",
+          inputClientX: initialPointerDownClientCoords?.x ?? null,
+          inputClientY: initialPointerDownClientCoords?.y ?? null,
+          inputSceneX: initialPointerDownSceneCoords?.x ?? null,
+          inputSceneY: initialPointerDownSceneCoords?.y ?? null,
+          localX,
+          localY,
+          lineHeightPx,
+          editorWidth,
+          clampedLineIndex,
+          resolvedIndex: resolved,
+          offsetLeft: app.state.offsetLeft,
+          offsetTop: app.state.offsetTop,
+          canvasRectLeft: canvasRect.left,
+          canvasRectTop: canvasRect.top,
+        };
+      }
+
+      return resolved;
+    }
+
+    const textNodeValue = whitespaceOverlayTextNode.nodeValue ?? "";
+    const len = textNodeValue.length;
+    if (len === 0) {
+      return 0;
+    }
+
+    const zoom = app.state.zoom.value;
+    const pointerClientX = initialPointerDownClientCoords
+      ? initialPointerDownClientCoords.x
+      : (unrotatedPointer!.x + app.state.scrollX) * zoom + app.state.offsetLeft;
+    const pointerClientY = initialPointerDownClientCoords
+      ? initialPointerDownClientCoords.y
+      : (unrotatedPointer!.y + app.state.scrollY) * zoom + app.state.offsetTop;
+
+    const lineHeightClientPx = lineHeightPx * zoom;
+    if (lineHeightClientPx <= 0) {
+      return 0;
+    }
+
+    const range = document.createRange();
+    const getCharRect = (idx: number): DOMRect | null => {
+      if (idx < 0 || idx >= len) {
+        return null;
+      }
+      if (textNodeValue[idx] === "\n") {
+        return null;
+      }
+      range.setStart(whitespaceOverlayTextNode, idx);
+      range.setEnd(whitespaceOverlayTextNode, idx + 1);
+      const rects =
+        "getClientRects" in range && typeof range.getClientRects === "function"
+          ? range.getClientRects()
+          : [];
+      if (rects.length > 0) {
+        return rects[0]!;
+      }
+      const r =
+        "getBoundingClientRect" in range &&
+        typeof (range as any).getBoundingClientRect === "function"
+          ? (range as any).getBoundingClientRect()
+          : null;
+      if (r && (r.width > 0 || r.height > 0)) {
+        return r as DOMRect;
+      }
+      return null;
+    };
+
+    const firstRenderableCharIndex = (() => {
+      for (let i = 0; i < len; i++) {
+        if (textNodeValue[i] !== "\n") {
+          return i;
+        }
+      }
+      return 0;
+    })();
+
+    const baseTextTopClientY = (() => {
+      const rect = getCharRect(firstRenderableCharIndex);
+      if (!rect) {
+        return pointerClientY;
+      }
+      return rect.top;
+    })();
+
+    const getLineIndexFromClientY = (y: number) => {
+      return Math.max(
+        0,
+        Math.floor((y - baseTextTopClientY + 1e-6) / lineHeightClientPx),
+      );
+    };
+
+    const cache = new Map<number, { x: number; y: number; line: number }>();
+    const getCaretPosForIndex = (caretIndex: number) => {
+      const idx = Math.max(0, Math.min(len, caretIndex));
+      const cached = cache.get(idx);
+      if (cached) {
+        return cached;
+      }
+
+      const editableRect = editable.getBoundingClientRect();
+      let caretClientX = editableRect.left;
+      let caretClientY = editableRect.top;
+
+      if (idx > 0 && textNodeValue[idx - 1] === "\n") {
+        const nextRect = getCharRect(idx);
+        if (nextRect) {
+          caretClientX = nextRect.left;
+          caretClientY = nextRect.top;
+        } else {
+          let nlCount = 0;
+          let prevIdx = idx - 1;
+          while (prevIdx >= 0 && textNodeValue[prevIdx] === "\n") {
+            nlCount += 1;
+            prevIdx -= 1;
+          }
+          const prevRect = getCharRect(prevIdx);
+          if (prevRect) {
+            caretClientX = prevRect.left;
+            caretClientY = prevRect.top + lineHeightClientPx * nlCount;
+          } else {
+            caretClientX = editableRect.left;
+            caretClientY = baseTextTopClientY + lineHeightClientPx * nlCount;
+          }
+        }
+      } else if (idx >= len || textNodeValue[idx] === "\n") {
+        let prevIdx = Math.min(len - 1, idx - 1);
+        while (prevIdx >= 0 && textNodeValue[prevIdx] === "\n") {
+          prevIdx -= 1;
+        }
+        const prevRect = getCharRect(prevIdx);
+        if (prevRect) {
+          caretClientX = prevRect.right;
+          caretClientY = prevRect.top;
+        }
+      } else {
+        const rect = getCharRect(idx);
+        if (rect) {
+          caretClientX = rect.left;
+          caretClientY = rect.top;
+        }
+      }
+
+      const line = getLineIndexFromClientY(caretClientY);
+      const result = { x: caretClientX, y: caretClientY, line };
+      cache.set(idx, result);
+      return result;
+    };
+
+    const nativeSelectionIndex = (() => {
+      const doc: any = document as any;
+      if (typeof doc.caretPositionFromPoint === "function") {
+        const pos = doc.caretPositionFromPoint(pointerClientX, pointerClientY);
+        const node = pos?.offsetNode;
+        const offset = pos?.offset;
+        if (node === whitespaceOverlayTextNode && Number.isFinite(offset)) {
+          return Math.max(0, Math.min(len, Number(offset)));
+        }
+      }
+      if (typeof doc.caretRangeFromPoint === "function") {
+        const r = doc.caretRangeFromPoint(pointerClientX, pointerClientY);
+        const node = r?.startContainer;
+        const offset = r?.startOffset;
+        if (node === whitespaceOverlayTextNode && Number.isFinite(offset)) {
+          return Math.max(0, Math.min(len, Number(offset)));
+        }
+      }
+      return null;
+    })();
+
+    if (nativeSelectionIndex !== null) {
+      if (
+        (window as any).__e2eOverlay ||
+        (window as any).EXCALIDRAW_WYSIWYG_DEBUG
+      ) {
+        const canvasRect = canvas.getBoundingClientRect();
+        (window as any).__e2eWysiwygPointerDebug = {
+          method: "native",
+          inputClientX: initialPointerDownClientCoords?.x ?? null,
+          inputClientY: initialPointerDownClientCoords?.y ?? null,
+          inputSceneX: initialPointerDownSceneCoords?.x ?? null,
+          inputSceneY: initialPointerDownSceneCoords?.y ?? null,
+          pointerClientX,
+          pointerClientY,
+          baseTextTopClientY,
+          lineHeightClientPx,
+          targetLine: getLineIndexFromClientY(pointerClientY),
+          resolvedIndex: nativeSelectionIndex,
+          offsetLeft: app.state.offsetLeft,
+          offsetTop: app.state.offsetTop,
+          canvasRectLeft: canvasRect.left,
+          canvasRectTop: canvasRect.top,
+        };
+      }
+      return nativeSelectionIndex;
+    }
+
+    const targetLine = getLineIndexFromClientY(pointerClientY);
+
+    let lo = 0;
+    let hi = len;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const { line } = getCaretPosForIndex(mid);
+      if (line < targetLine) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    let idx = lo;
+    if (idx > len) {
+      idx = len;
+    }
+
+    const { line: lineAtIdx } = getCaretPosForIndex(idx);
+
+    let startLo = 0;
+    let startHi = idx;
+    while (startLo < startHi) {
+      const mid = Math.floor((startLo + startHi) / 2);
+      const { line } = getCaretPosForIndex(mid);
+      if (line < lineAtIdx) {
+        startLo = mid + 1;
+      } else {
+        startHi = mid;
+      }
+    }
+    const lineStart = startLo;
+
+    let endLo = idx;
+    let endHi = len;
+    while (endLo < endHi) {
+      const mid = Math.floor((endLo + endHi) / 2);
+      const { line } = getCaretPosForIndex(mid);
+      if (line <= lineAtIdx) {
+        endLo = mid + 1;
+      } else {
+        endHi = mid;
+      }
+    }
+    const lineEnd = endLo;
+
+    let xLo = lineStart;
+    let xHi = lineEnd;
+    while (xLo < xHi) {
+      const mid = Math.floor((xLo + xHi) / 2);
+      const { x } = getCaretPosForIndex(mid);
+      if (x < pointerClientX) {
+        xLo = mid + 1;
+      } else {
+        xHi = mid;
+      }
+    }
+
+    const right = Math.max(
+      lineStart,
+      Math.min(Math.max(lineStart, lineEnd - 1), xLo),
+    );
+    const left = Math.max(lineStart, right - 1);
+    const leftPos = getCaretPosForIndex(left);
+    const rightPos = getCaretPosForIndex(right);
+
+    if (right === left) {
+      return right;
+    }
+
+    const resolved =
+      Math.abs(rightPos.x - pointerClientX) <
+      Math.abs(leftPos.x - pointerClientX)
+        ? right
+        : left;
+
+    if (
+      (window as any).__e2eOverlay ||
+      (window as any).EXCALIDRAW_WYSIWYG_DEBUG
+    ) {
+      const canvasRect = canvas.getBoundingClientRect();
+      (window as any).__e2eWysiwygPointerDebug = {
+        method: "binary",
+        inputClientX: initialPointerDownClientCoords?.x ?? null,
+        inputClientY: initialPointerDownClientCoords?.y ?? null,
+        inputSceneX: initialPointerDownSceneCoords?.x ?? null,
+        inputSceneY: initialPointerDownSceneCoords?.y ?? null,
+        pointerClientX,
+        pointerClientY,
+        baseTextTopClientY,
+        lineHeightClientPx,
+        targetLine,
+        resolvedIndex: resolved,
+        offsetLeft: app.state.offsetLeft,
+        offsetTop: app.state.offsetTop,
+        canvasRectLeft: canvasRect.left,
+        canvasRectTop: canvasRect.top,
+      };
+    }
+
+    return resolved;
+  };
 
   if (onChange) {
     editable.onpaste = async (event) => {
@@ -428,29 +1297,66 @@ export const textWysiwyg = ({
         editable.selectionStart = selectionStart;
         editable.selectionEnd = selectionStart;
       }
+      updateWhitespaceOverlayContent();
       onChange(editable.value);
+      scheduleCaretUpdate();
     };
   }
 
   editable.onkeydown = (event) => {
-    if (!event.shiftKey && actionZoomIn.keyTest(event)) {
+    if (
+      event.altKey &&
+      !event.shiftKey &&
+      !event[KEYS.CTRL_OR_CMD] &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown")
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      moveLines(event.key === "ArrowUp" ? "up" : "down");
+      editable.dispatchEvent(new Event("input"));
+      scheduleCaretUpdate();
+    } else if (!event.shiftKey && actionZoomIn.keyTest(event)) {
       event.preventDefault();
       app.actionManager.executeAction(actionZoomIn);
       updateWysiwygStyle();
+      scheduleCaretUpdate();
     } else if (!event.shiftKey && actionZoomOut.keyTest(event)) {
       event.preventDefault();
       app.actionManager.executeAction(actionZoomOut);
       updateWysiwygStyle();
+      scheduleCaretUpdate();
     } else if (!event.shiftKey && actionResetZoom.keyTest(event)) {
       event.preventDefault();
       app.actionManager.executeAction(actionResetZoom);
       updateWysiwygStyle();
+      scheduleCaretUpdate();
+    } else if (
+      event[KEYS.CTRL_OR_CMD] &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === "c"
+    ) {
+      const { selectionStart, selectionEnd } = editable;
+      if (selectionStart !== selectionEnd) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const caretIndex = selectionEnd ?? 0;
+      const value = editable.value;
+      const lineStart =
+        value.lastIndexOf("\n", Math.max(0, caretIndex - 1)) + 1;
+      const nextNewline = value.indexOf("\n", caretIndex);
+      const lineEnd = nextNewline === -1 ? value.length : nextNewline;
+      const lineText = value.slice(lineStart, lineEnd);
+      void copyTextToSystemClipboard(lineText);
     } else if (actionDecreaseFontSize.keyTest(event)) {
       app.actionManager.executeAction(actionDecreaseFontSize);
     } else if (actionIncreaseFontSize.keyTest(event)) {
       app.actionManager.executeAction(actionIncreaseFontSize);
     } else if (event.key === KEYS.ESCAPE) {
       event.preventDefault();
+      event.stopPropagation();
       submittedViaKeyboard = true;
       handleSubmit();
     } else if (actionSaveToActiveFile.keyTest(event)) {
@@ -482,6 +1388,17 @@ export const textWysiwyg = ({
       editable.dispatchEvent(new Event("input"));
     }
   };
+
+  editable.addEventListener("keyup", scheduleCaretUpdate);
+  editable.addEventListener("mouseup", scheduleCaretUpdate);
+  editable.addEventListener("focus", scheduleCaretUpdate);
+
+  const onSelectionChange = () => {
+    if (document.activeElement === editable) {
+      scheduleCaretUpdate();
+    }
+  };
+  document.addEventListener("selectionchange", onSelectionChange);
 
   const TAB_SIZE = 4;
   const TAB = " ".repeat(TAB_SIZE);
@@ -546,6 +1463,78 @@ export const textWysiwyg = ({
         selectionEnd - TAB_SIZE * removedTabs.length,
       );
     }
+  };
+
+  const moveLines = (direction: "up" | "down") => {
+    const { selectionStart, selectionEnd } = editable;
+    const value = editable.value;
+    const endForLine =
+      selectionStart === selectionEnd
+        ? selectionEnd
+        : Math.max(selectionStart, selectionEnd - 1);
+
+    const blockStart =
+      value.lastIndexOf("\n", Math.max(0, selectionStart - 1)) + 1;
+    const blockEndNewlineIndex = value.indexOf("\n", endForLine);
+    const blockEnd =
+      blockEndNewlineIndex === -1 ? value.length : blockEndNewlineIndex + 1;
+
+    if (direction === "up") {
+      if (blockStart === 0) {
+        return;
+      }
+      const prevLineStart =
+        value.lastIndexOf("\n", Math.max(0, blockStart - 2)) + 1;
+      const prevLineOriginal = value.slice(prevLineStart, blockStart);
+      const prevLineLength = prevLineOriginal.length;
+      let prevLine = prevLineOriginal;
+      let block = value.slice(blockStart, blockEnd);
+
+      if (blockEnd === value.length && !value.endsWith("\n")) {
+        if (!block.endsWith("\n")) {
+          block = `${block}\n`;
+        }
+        if (prevLine.endsWith("\n")) {
+          prevLine = prevLine.slice(0, -1);
+        }
+      }
+      editable.value =
+        value.slice(0, prevLineStart) +
+        block +
+        prevLine +
+        value.slice(blockEnd);
+      const shift = -prevLineLength;
+      editable.selectionStart = selectionStart + shift;
+      editable.selectionEnd = selectionEnd + shift;
+      return;
+    }
+
+    if (blockEnd === value.length) {
+      return;
+    }
+    const nextLineEndNewlineIndex = value.indexOf("\n", blockEnd);
+    const nextLineEnd =
+      nextLineEndNewlineIndex === -1
+        ? value.length
+        : nextLineEndNewlineIndex + 1;
+    const nextLineOriginal = value.slice(blockEnd, nextLineEnd);
+    const nextLineHasNewline = nextLineOriginal.endsWith("\n");
+    let nextLine = nextLineOriginal;
+    let block = value.slice(blockStart, blockEnd);
+
+    if (!nextLineHasNewline) {
+      if (block.endsWith("\n")) {
+        block = block.slice(0, -1);
+      }
+      nextLine = `${nextLine}\n`;
+    }
+    editable.value =
+      value.slice(0, blockStart) + nextLine + block + value.slice(nextLineEnd);
+    const shift = nextLineHasNewline
+      ? nextLineOriginal.length
+      : nextLine.length;
+    editable.selectionStart = selectionStart + shift;
+    editable.selectionEnd = selectionEnd + shift;
   };
 
   /**
@@ -646,9 +1635,39 @@ export const textWysiwyg = ({
 
   const cleanup = () => {
     // remove events to ensure they don't late-fire
+    keepCaretVisibleWhilePointerDown = false;
     editable.onblur = null;
     editable.oninput = null;
     editable.onkeydown = null;
+    editable.removeEventListener("keyup", scheduleCaretUpdate);
+    editable.removeEventListener("mouseup", scheduleCaretUpdate);
+    editable.removeEventListener("focus", scheduleCaretUpdate);
+    document.removeEventListener("selectionchange", onSelectionChange);
+    if (caretUpdateRaf != null) {
+      cancelAnimationFrame(caretUpdateRaf);
+      caretUpdateRaf = null;
+    }
+
+    if (dblClickCountdownRaf != null) {
+      cancelAnimationFrame(dblClickCountdownRaf);
+      dblClickCountdownRaf = null;
+    }
+    if (tripleClickCountdownRaf != null) {
+      cancelAnimationFrame(tripleClickCountdownRaf);
+      tripleClickCountdownRaf = null;
+    }
+    emitCountdown(WORD_COUNTDOWN_EVENT, {
+      kind: "word",
+      remainingMs: 0,
+      durationMs: dblClickCountdownDurationMs,
+      active: false,
+    });
+    emitCountdown(LINE_COUNTDOWN_EVENT, {
+      kind: "line",
+      remainingMs: 0,
+      durationMs: tripleClickCountdownDurationMs,
+      active: false,
+    });
 
     if (observer) {
       observer.disconnect();
@@ -657,6 +1676,8 @@ export const textWysiwyg = ({
     window.removeEventListener("resize", updateWysiwygStyle);
     window.removeEventListener("wheel", stopEvent, true);
     window.removeEventListener("pointerdown", onPointerDown);
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("contextmenu", onContextMenu);
     window.removeEventListener("pointerup", bindBlurEvent);
     window.removeEventListener("blur", handleSubmit);
     window.removeEventListener("beforeunload", handleSubmit);
@@ -665,6 +1686,7 @@ export const textWysiwyg = ({
     unbindOnScroll();
 
     editable.remove();
+    whitespaceOverlay.remove();
   };
 
   const bindBlurEvent = (event?: MouseEvent) => {
@@ -723,6 +1745,17 @@ export const textWysiwyg = ({
       return;
     }
 
+    if (event.button === POINTER_BUTTON.SECONDARY) {
+      keepCaretVisibleWhilePointerDown = true;
+      scheduleCaretUpdate();
+      if (target instanceof HTMLTextAreaElement) {
+        event.preventDefault();
+        app.handleCanvasPanUsingWheelOrSpaceDrag(event);
+      }
+      temporarilyDisableSubmit();
+      return;
+    }
+
     const isPropertiesTrigger =
       target instanceof HTMLElement &&
       target.classList.contains("properties-trigger");
@@ -744,6 +1777,7 @@ export const textWysiwyg = ({
       temporarilyDisableSubmit();
     } else if (
       event.target instanceof HTMLCanvasElement &&
+      event.button === POINTER_BUTTON.MAIN &&
       // Vitest simply ignores stopPropagation, capture-mode, or rAF
       // so without introducing crazier hacks, nothing we can do
       !isTestEnv()
@@ -757,6 +1791,25 @@ export const textWysiwyg = ({
       requestAnimationFrame(() => {
         handleSubmit();
       });
+    }
+  };
+
+  const onPointerUp = (event: PointerEvent) => {
+    if (event.button === POINTER_BUTTON.SECONDARY) {
+      keepCaretVisibleWhilePointerDown = false;
+      scheduleCaretUpdate();
+    }
+  };
+
+  const onContextMenu = (event: MouseEvent) => {
+    const target = event.target;
+    if (
+      (target instanceof HTMLElement || target instanceof SVGElement) &&
+      (target.closest(".excalidraw-textEditorContainer") ||
+        target.closest(".excalidraw__canvas"))
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
     }
   };
 
@@ -785,13 +1838,92 @@ export const textWysiwyg = ({
   // ---------------------------------------------------------------------------
 
   let isDestroyed = false;
+  let lastPointerUpAt: number | null = null;
+  let firstPointerUpAt: number | null = null;
+  let lastWordSelectionAt: number | null = null;
+  let lastNativeDblClickAt: number | null = null;
+  let dblClickCountdownRaf: number | null = null;
+  let dblClickCountdownStartAt = 0;
+  let dblClickCountdownDurationMs = getDblClickSelectWordIntervalMs();
+  let tripleClickCountdownRaf: number | null = null;
+  let tripleClickCountdownStartAt = 0;
+  let tripleClickCountdownDurationMs = getTripleClickSelectLineIntervalMs();
 
-  if (autoSelect) {
-    // select on init (focusing is done separately inside the bindBlurEvent()
-    // because we need it to happen *after* the blur event from `pointerdown`)
-    editable.select();
-  }
-  bindBlurEvent();
+  const stopDblClickCountdown = () => {
+    if (dblClickCountdownRaf != null) {
+      cancelAnimationFrame(dblClickCountdownRaf);
+      dblClickCountdownRaf = null;
+    }
+    emitCountdown(WORD_COUNTDOWN_EVENT, {
+      kind: "word",
+      remainingMs: 0,
+      durationMs: dblClickCountdownDurationMs,
+      active: false,
+    });
+  };
+
+  const startDblClickCountdown = () => {
+    stopDblClickCountdown();
+    dblClickCountdownDurationMs = getDblClickSelectWordIntervalMs();
+    dblClickCountdownStartAt = performance.now();
+
+    const tick = () => {
+      const elapsed = performance.now() - dblClickCountdownStartAt;
+      const remaining = Math.max(0, dblClickCountdownDurationMs - elapsed);
+      const active = remaining > 0;
+      emitCountdown(WORD_COUNTDOWN_EVENT, {
+        kind: "word",
+        remainingMs: remaining,
+        durationMs: dblClickCountdownDurationMs,
+        active,
+      });
+      if (active) {
+        dblClickCountdownRaf = requestAnimationFrame(tick);
+      } else {
+        dblClickCountdownRaf = null;
+      }
+    };
+
+    tick();
+  };
+
+  const stopTripleClickCountdown = () => {
+    if (tripleClickCountdownRaf != null) {
+      cancelAnimationFrame(tripleClickCountdownRaf);
+      tripleClickCountdownRaf = null;
+    }
+    emitCountdown(LINE_COUNTDOWN_EVENT, {
+      kind: "line",
+      remainingMs: 0,
+      durationMs: tripleClickCountdownDurationMs,
+      active: false,
+    });
+  };
+
+  const startTripleClickCountdown = () => {
+    stopTripleClickCountdown();
+    tripleClickCountdownDurationMs = getTripleClickSelectLineIntervalMs();
+    tripleClickCountdownStartAt = performance.now();
+
+    const tick = () => {
+      const elapsed = performance.now() - tripleClickCountdownStartAt;
+      const remaining = Math.max(0, tripleClickCountdownDurationMs - elapsed);
+      const active = remaining > 0;
+      emitCountdown(LINE_COUNTDOWN_EVENT, {
+        kind: "line",
+        remainingMs: remaining,
+        durationMs: tripleClickCountdownDurationMs,
+        active,
+      });
+      if (active) {
+        tripleClickCountdownRaf = requestAnimationFrame(tick);
+      } else {
+        tripleClickCountdownRaf = null;
+      }
+    };
+
+    tick();
+  };
 
   // reposition wysiwyg in case of canvas is resized. Using ResizeObserver
   // is preferred so we catch changes from host, where window may not resize.
@@ -805,17 +1937,232 @@ export const textWysiwyg = ({
     window.addEventListener("resize", updateWysiwygStyle);
   }
 
-  editable.onpointerdown = (event) => event.stopPropagation();
+  editable.onpointerdown = (event) => {
+    event.stopPropagation();
+    if (event.button === POINTER_BUTTON.MAIN) {
+      if (dblClickCountdownRaf == null) {
+        startDblClickCountdown();
+      }
+    }
+  };
+
+  editable.addEventListener("dblclick", () => {
+    lastNativeDblClickAt = performance.now();
+    stopDblClickCountdown();
+  });
+
+  editable.addEventListener("pointerup", (event) => {
+    if (event.button !== POINTER_BUTTON.MAIN) {
+      return;
+    }
+    requestAnimationFrame(() => {
+      if (document.activeElement !== editable) {
+        return;
+      }
+      if (editable.selectionStart !== editable.selectionEnd) {
+        return;
+      }
+
+      const text = whitespaceOverlayTextNode.nodeValue ?? "";
+      if (text.length === 0) {
+        return;
+      }
+      const clampedOffset = Math.max(
+        0,
+        Math.min(text.length, editable.selectionEnd ?? 0),
+      );
+      const range = document.createRange();
+      const getCharRect = (idx: number): DOMRect | null => {
+        if (idx < 0 || idx >= text.length || text[idx] === "\n") {
+          return null;
+        }
+        range.setStart(whitespaceOverlayTextNode, idx);
+        range.setEnd(whitespaceOverlayTextNode, idx + 1);
+        const rects =
+          "getClientRects" in range &&
+          typeof range.getClientRects === "function"
+            ? range.getClientRects()
+            : [];
+        if (rects.length > 0) {
+          return rects[0]!;
+        }
+        const r = range.getBoundingClientRect();
+        if (r.width > 0 || r.height > 0) {
+          return r;
+        }
+        return null;
+      };
+
+      const contains = (rect: DOMRect) =>
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom;
+
+      const idxA = Math.max(0, Math.min(text.length - 1, clampedOffset));
+      const idxB = Math.max(0, Math.min(text.length - 1, clampedOffset - 1));
+      const rectA = getCharRect(idxA);
+      const rectB = getCharRect(idxB);
+
+      let nextIndex: number | null = null;
+      if (rectA && contains(rectA)) {
+        nextIndex = idxA + 1;
+      } else if (rectB && contains(rectB)) {
+        nextIndex = idxB + 1;
+      }
+
+      if (nextIndex != null) {
+        const finalIndex = Math.max(0, Math.min(text.length, nextIndex));
+        if (finalIndex !== editable.selectionEnd) {
+          editable.selectionStart = editable.selectionEnd = finalIndex;
+          scheduleCaretUpdate();
+        }
+      }
+
+      if (lastNativeDblClickAt != null) {
+        const sinceNative = performance.now() - lastNativeDblClickAt;
+        if (sinceNative >= 0 && sinceNative < 80) {
+          lastPointerUpAt = null;
+          firstPointerUpAt = null;
+          lastWordSelectionAt = null;
+          stopTripleClickCountdown();
+          return;
+        }
+      }
+
+      const now = performance.now();
+      if (lastWordSelectionAt != null) {
+        const sinceWord = now - lastWordSelectionAt;
+        const tripleAfterWordMs = getTripleClickSelectLineIntervalMs();
+        if (sinceWord >= 0 && sinceWord <= tripleAfterWordMs) {
+          const value = editable.value;
+          const start = Math.max(
+            0,
+            Math.min(value.length, editable.selectionStart ?? 0),
+          );
+          const end = Math.max(
+            start,
+            Math.min(value.length, editable.selectionEnd ?? start),
+          );
+
+          const lineStart = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+          const nextNewline = value.indexOf("\n", Math.max(end, lineStart));
+          const lineEnd = nextNewline === -1 ? value.length : nextNewline;
+
+          editable.selectionStart = lineStart;
+          editable.selectionEnd = lineEnd;
+          scheduleCaretUpdate();
+
+          lastPointerUpAt = null;
+          firstPointerUpAt = null;
+          lastWordSelectionAt = null;
+          stopTripleClickCountdown();
+          stopDblClickCountdown();
+          return;
+        }
+        lastWordSelectionAt = null;
+        stopTripleClickCountdown();
+      }
+
+      if (
+        lastPointerUpAt != null &&
+        now - lastPointerUpAt <= getDblClickSelectWordIntervalMs()
+      ) {
+        const value = editable.value;
+        const caretIndex = Math.max(
+          0,
+          Math.min(value.length, editable.selectionEnd ?? 0),
+        );
+
+        const pivot =
+          value.length === 0
+            ? 0
+            : Math.max(0, Math.min(value.length - 1, caretIndex - 1));
+        const isWs = (ch: string) => /\s/.test(ch);
+        const pivotIsWs = value[pivot] != null ? isWs(value[pivot]) : true;
+
+        let start = pivotIsWs ? pivot : pivot;
+        let end = pivotIsWs ? pivot + 1 : pivot + 1;
+
+        while (start > 0 && isWs(value[start - 1]) === pivotIsWs) {
+          start -= 1;
+        }
+        while (end < value.length && isWs(value[end]) === pivotIsWs) {
+          end += 1;
+        }
+
+        const clampedStart = Math.max(0, Math.min(value.length, start));
+        const clampedEnd = Math.max(clampedStart, Math.min(value.length, end));
+
+        if (clampedStart !== clampedEnd) {
+          editable.selectionStart = clampedStart;
+          editable.selectionEnd = clampedEnd;
+          scheduleCaretUpdate();
+        }
+
+        lastPointerUpAt = null;
+        firstPointerUpAt = null;
+        lastWordSelectionAt = now;
+        startTripleClickCountdown();
+        stopDblClickCountdown();
+        return;
+      }
+
+      if (firstPointerUpAt == null) {
+        firstPointerUpAt = now;
+      } else if (now - firstPointerUpAt > getTripleClickTotalIntervalMs()) {
+        firstPointerUpAt = now;
+      }
+      lastPointerUpAt = now;
+    });
+  });
 
   // rAF (+ capture to by doubly sure) so we don't catch te pointerdown that
   // triggered the wysiwyg
   requestAnimationFrame(() => {
     window.addEventListener("pointerdown", onPointerDown, { capture: true });
+    window.addEventListener("pointerup", onPointerUp, { capture: true });
+    window.addEventListener("contextmenu", onContextMenu, { capture: true });
   });
   window.addEventListener("beforeunload", handleSubmit);
-  excalidrawContainer
-    ?.querySelector(".excalidraw-textEditorContainer")!
-    .appendChild(editable);
+  const textEditorContainer = excalidrawContainer?.querySelector(
+    ".excalidraw-textEditorContainer",
+  )!;
+
+  // overlay 需要在 textarea 之前插入，确保 textarea（真实文本）始终在最上层可交互
+  textEditorContainer.appendChild(whitespaceOverlay);
+  textEditorContainer.appendChild(editable);
+
+  const initialSelectionIndex = getSelectionIndexFromPointerDown();
+  if (initialSelectionIndex !== null) {
+    editable.selectionStart = editable.selectionEnd = initialSelectionIndex;
+  } else if (autoSelect) {
+    editable.select();
+  }
+
+  if (initialPointerDownSceneCoords || initialPointerDownClientCoords) {
+    const initialStart = editable.selectionStart;
+    const initialEnd = editable.selectionEnd;
+    requestAnimationFrame(() => {
+      if (!editable.isConnected) {
+        return;
+      }
+      if (
+        editable.selectionStart !== initialStart ||
+        editable.selectionEnd !== initialEnd
+      ) {
+        return;
+      }
+      const recalculatedSelectionIndex = getSelectionIndexFromPointerDown();
+      if (recalculatedSelectionIndex === null) {
+        return;
+      }
+      editable.selectionStart = recalculatedSelectionIndex;
+      editable.selectionEnd = recalculatedSelectionIndex;
+      scheduleCaretUpdate();
+    });
+  }
+  bindBlurEvent();
 
   return handleSubmit;
 };

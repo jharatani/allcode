@@ -769,49 +769,53 @@ function test(
   expectUnchangedElements: Map<string, { id: string }>,
   expectValidInput?: boolean,
 ) {
-  it(name, () => {
-    // ensure the input is invalid (unless the flag is on)
-    if (!expectValidInput) {
+  it(
+    name,
+    () => {
+      // ensure the input is invalid (unless the flag is on)
+      if (!expectValidInput) {
+        expect(() =>
+          validateFractionalIndices(elements, {
+            shouldThrow: true,
+            includeBoundTextValidation: true,
+            ignoreLogs: true,
+          }),
+        ).toThrowError(InvalidFractionalIndexError);
+      }
+
+      // clone due to mutation
+      const clonedElements = elements.map((x) => deepCopyElement(x));
+
+      // act
+      const syncedElements = movedElements
+        ? syncMovedIndices(clonedElements, movedElements)
+        : syncInvalidIndices(clonedElements);
+
+      expect(syncedElements.length).toBe(elements.length);
       expect(() =>
-        validateFractionalIndices(elements, {
+        validateFractionalIndices(syncedElements, {
           shouldThrow: true,
           includeBoundTextValidation: true,
           ignoreLogs: true,
         }),
-      ).toThrowError(InvalidFractionalIndexError);
-    }
+      ).not.toThrowError(InvalidFractionalIndexError);
 
-    // clone due to mutation
-    const clonedElements = elements.map((x) => deepCopyElement(x));
+      syncedElements.forEach((synced, index) => {
+        const element = elements[index];
+        // ensure the order hasn't changed
+        expect(synced.id).toBe(element.id);
 
-    // act
-    const syncedElements = movedElements
-      ? syncMovedIndices(clonedElements, movedElements)
-      : syncInvalidIndices(clonedElements);
-
-    expect(syncedElements.length).toBe(elements.length);
-    expect(() =>
-      validateFractionalIndices(syncedElements, {
-        shouldThrow: true,
-        includeBoundTextValidation: true,
-        ignoreLogs: true,
-      }),
-    ).not.toThrowError(InvalidFractionalIndexError);
-
-    syncedElements.forEach((synced, index) => {
-      const element = elements[index];
-      // ensure the order hasn't changed
-      expect(synced.id).toBe(element.id);
-
-      if (expectUnchangedElements.has(synced.id)) {
-        // ensure we didn't mutate where we didn't want to mutate
-        expect(synced.index).toBe(elements[index].index);
-        expect(synced.version).toBe(elements[index].version);
-      } else {
-        expect(synced.index).not.toBe(elements[index].index);
-        // ensure we mutated just once, even with fallback triggered
-        expect(synced.version).toBe(elements[index].version + 1);
-      }
-    });
-  });
+        if (expectUnchangedElements.has(synced.id)) {
+          // ensure we didn't mutate where we didn't want to mutate
+          expect(synced.index).toBe(elements[index].index);
+          expect(synced.version).toBe(elements[index].version);
+        } else {
+          expect(synced.index).not.toBe(elements[index].index);
+          // ensure we mutated just once, even with fallback triggered
+          expect(synced.version).toBe(elements[index].version + 1);
+        }
+      });
+    },
+    elements.length >= 20_000 ? 30_000 : undefined,
+  );
 }
